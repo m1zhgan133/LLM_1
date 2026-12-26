@@ -13,7 +13,12 @@ def yarn_inv_freq(inv_freq: torch.Tensor, scale: float, l_train: int, alpha: flo
 
     Формулы: TECH_REPORT.md, раздел 2.3; заметки по реализации: приложение A.1.
     """
-    raise NotImplementedError("TODO: yarn_inv_freq")
+    if scale == 1.0:
+        return inv_freq
+
+    rotations = inv_freq * (l_train / math.tau)
+    ramp = ((rotations - alpha) / (beta - alpha)).clamp(0.0, 1.0)
+    return (1.0 - ramp) * inv_freq / scale + ramp * inv_freq
 
 
 def yarn_mscale(scale: float) -> float:
@@ -21,4 +26,4 @@ def yarn_mscale(scale: float) -> float:
 
     Формула: TECH_REPORT.md, раздел 2.3; приложение A.1.
     """
-    raise NotImplementedError("TODO: yarn_mscale")
+    return 1.0 + 0.1 * math.log(scale)

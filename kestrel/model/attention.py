@@ -15,7 +15,13 @@ def expand_kv(x: torch.Tensor, n_heads: int) -> torch.Tensor:
     Какая KV-голова достаётся голове запросов h, описано в TECH_REPORT.md, раздел 2.2; приложение A.2.
     Если n_heads не делится на Hkv, бросает ValueError.
     """
-    raise NotImplementedError("TODO: expand_kv")
+    n_kv_heads = x.shape[1]
+    group_size, remainder = divmod(n_heads, n_kv_heads)
+    if remainder:
+        raise ValueError("n_heads должно делиться на число KV-голов")
+    if group_size == 1:
+        return x
+    return x.repeat_interleave(group_size, dim=1)
 
 
 class GQAttention(nn.Module):
@@ -64,4 +70,30 @@ class GQAttention(nn.Module):
         - scale передаётся обязательно (иначе теряется m^2).
         Алгоритм: TECH_REPORT.md, раздел 2.2 и приложение A.2.
         """
-        raise NotImplementedError("TODO: GQAttention.forward")
+        batch_size, seq_len, _ = x.shape
+        offset = cache.seq_len(layer_idx) if cache is not None else 0
+        q = self.q_proj(x).reshape(batch_size, seq_len, self.n_heads, self.head_dim)
+        k = self.k_proj(x).reshape(batch_size, seq_len, self.n_kv_heads, self.head_dim)
+        v = self.v_proj(x).reshape(batch_size, seq_len, self.n_kv_heads, self.head_dim)
+
+        positions = torch.arange(offset, offset + seq_len, device=x.device)
+        q = self.rotary(self.q_norm(q).transpose(1, 2), positions)
+        k = self.rotary(self.k_norm(k).transpose(1, 2), positions)
+        v = v.transpose(1, 2)
+        if cache is not None:
+            k, v = cache.update(layer_idx, k, v)
+
+        attn_mask = None
+        if offset > 0:
+            key_positions = torch.arange(k.shape[2], device=x.device)
+            attn_mask = key_positions[None, :] <= positions[:, None]
+
+        attended = F.scaled_dot_product_attention(
+            q,
+            expand_kv(k, self.n_heads),
+            expand_kv(v, self.n_heads),
+            attn_mask=attn_mask,
+            is_causal=offset == 0,
+            scale=self.rotary.mscale ** 2 / math.sqrt(self.head_dim),
+        )
+        return self.o_proj(attended.transpose(1, 2).reshape(batch_size, seq_len, self.n_heads * self.head_dim))
