@@ -32,4 +32,41 @@ class AdamW(torch.optim.Optimizer):
         """Один шаг оптимизации. closure -- функция, заново считающая loss и градиенты (необязательна);
         если она передана, шаг возвращает её значение, иначе None.
         """
-        raise NotImplementedError("TODO: AdamW.step")
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr = group["lr"]
+            beta1, beta2 = group["betas"]
+            eps = group["eps"]
+            weight_decay = group["weight_decay"]
+
+            for param in group["params"]:
+                grad = param.grad
+                if grad is None:
+                    continue
+                if grad.is_sparse:
+                    raise RuntimeError("AdamW не поддерживает разреженные градиенты")
+
+                state = self.state[param]
+                if not state:
+                    state["step"] = 0
+                    state["exp_avg"] = torch.zeros_like(param)
+                    state["exp_avg_sq"] = torch.zeros_like(param)
+
+                state["step"] += 1
+                step = state["step"]
+                exp_avg = state["exp_avg"]
+                exp_avg_sq = state["exp_avg_sq"]
+
+                param.mul_(1.0 - lr * weight_decay)
+                exp_avg.lerp_(grad, 1.0 - beta1)
+                exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+
+                step_size = lr / (1.0 - beta1 ** step)
+                denom = exp_avg_sq.sqrt().div_(math.sqrt(1.0 - beta2 ** step)).add_(eps)
+                param.addcdiv_(exp_avg, denom, value=-step_size)
+
+        return loss
