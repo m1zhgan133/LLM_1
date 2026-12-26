@@ -11,7 +11,8 @@ def route(logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]
     -- вес эксперта indices[n, j], веса токена в сумме дают 1. Формулы: TECH_REPORT.md, раздел 2.4;
     приложение A.3.
     """
-    raise NotImplementedError("TODO: route")
+    selected_logits, indices = logits.topk(top_k, dim=-1)
+    return selected_logits.softmax(dim=-1), indices
 
 
 def switch_aux_loss(logits: torch.Tensor, indices: torch.Tensor, alpha: float) -> torch.Tensor:
@@ -20,7 +21,18 @@ def switch_aux_loss(logits: torch.Tensor, indices: torch.Tensor, alpha: float) -
     logits: [N, E] -- логиты роутера; indices: [N, k] -- выбранные эксперты (из route).
     Формулы: TECH_REPORT.md, раздел 2.4; приложение A.3.
     """
-    raise NotImplementedError("TODO: switch_aux_loss")
+    loss, _ = _switch_aux_and_load(logits, indices, alpha)
+    return loss
+
+
+def _switch_aux_and_load(
+    logits: torch.Tensor, indices: torch.Tensor, alpha: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n_experts = logits.shape[-1]
+    mean_probs = logits.softmax(dim=-1).mean(dim=0)
+    counts = torch.bincount(indices.flatten(), minlength=n_experts)
+    load = counts.to(mean_probs.dtype) / indices.numel()
+    return alpha * n_experts * (load * mean_probs).sum(), load
 
 
 class MoE(nn.Module):
@@ -47,4 +59,21 @@ class MoE(nn.Module):
         forward (detached, сумма равна 1). Логиты роутера считаются минимум в fp32. Алгоритм:
         TECH_REPORT.md, раздел 2.4 и приложение A.3.
         """
-        raise NotImplementedError("TODO: MoE.forward")
+        tokens = x.reshape(-1, x.shape[-1])
+        logits = self.router(tokens)
+        logits = logits.to(torch.promote_types(logits.dtype, torch.float32))
+        weights, indices = route(logits, self.top_k)
+
+        output = torch.zeros_like(tokens)
+        for expert_idx, expert in enumerate(self.experts):
+            token_idx, slot_idx = (indices == expert_idx).nonzero(as_tuple=True)
+            if token_idx.numel() == 0:
+                continue
+            expert_output = expert(tokens[token_idx])
+            expert_weight = weights[token_idx, slot_idx, None].to(expert_output.dtype)
+            weighted_output = (expert_weight * expert_output).to(output.dtype)
+            output.index_add_(0, token_idx, weighted_output)
+
+        aux_loss, load = _switch_aux_and_load(logits, indices, self.aux_alpha)
+        self.last_load = load.detach()
+        return output.reshape_as(x), aux_loss
